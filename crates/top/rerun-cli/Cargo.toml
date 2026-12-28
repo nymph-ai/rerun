@@ -103,6 +103,9 @@ db_local = ["rerun/db_local"]
 ## Fixed for default Rust builds in Lance 15.0.0-beta.10: <https://github.com/lance-format/lance/issues/3073>.
 lance = ["re_db_local/lance"]
 
+## Let `rerun server` read recordings from S3 and S3-compatible object stores.
+s3 = ["re_db_local/s3"]
+
 ## Enables integration with `re_perf_telemetry` (OpenTelemetry, Jaeger).
 ##
 ## This only works on native, and only with `TELEMETRY_ENABLED` set.

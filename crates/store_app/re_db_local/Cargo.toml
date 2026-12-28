@@ -38,6 +38,9 @@ default = []
 ## Enable reading in LanceDB files. Required for tables.
 lance = ["dep:lance"]
 
+## Serve recordings from S3 and S3-compatible object stores.
+s3 = ["dep:object_store"]
+
 [dependencies]
 
 # Rerun
@@ -61,6 +64,7 @@ re_types_core.workspace = true
 # External
 ahash.workspace = true
 anyhow.workspace = true
+async-trait.workspace = true
 arrow.workspace = true
 bincode.workspace = true
 datafusion.workspace = true
@@ -94,6 +98,7 @@ hmac.workspace = true
 http.workspace = true
 http-body.workspace = true
 lance = { workspace = true, optional = true }
+object_store = { workspace = true, optional = true }
 opentelemetry.workspace = true
 sha2.workspace = true
 tempfile.workspace = true

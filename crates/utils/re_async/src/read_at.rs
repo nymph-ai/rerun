@@ -34,6 +34,17 @@ pub trait AsyncReadAt: Send + Sync {
     async fn size(&self) -> io::Result<u64>;
 }
 
+#[async_trait::async_trait]
+impl<T: AsyncReadAt + ?Sized> AsyncReadAt for Box<T> {
+    async fn read_exact_at(&self, span: Span<u64>) -> io::Result<bytes::Bytes> {
+        (**self).read_exact_at(span).await
+    }
+
+    async fn size(&self) -> io::Result<u64> {
+        (**self).size().await
+    }
+}
+
 /// Blocking positional reads backed by the OS. `pread`/`seek_read` do not use the file cursor,
 /// so `&self` reads are safe to issue concurrently.
 #[cfg(not(target_arch = "wasm32"))]

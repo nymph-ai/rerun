@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::sync::Arc;
 
 use arrow::array::RecordBatch;
@@ -12,6 +11,8 @@ use re_log_encoding::{RrdChunkProvider, RrdFooter};
 #[cfg(not(target_arch = "wasm32"))]
 use re_log_types::StoreKind;
 use re_log_types::{EntityPath, StoreId};
+
+use super::RrdLocation;
 
 /// A store backend: either an in-memory eager store or a provider-backed lazy store.
 ///
@@ -114,20 +115,20 @@ impl ResolvedStore {
     /// (whole file read into memory) when the footer is missing.
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn load_rrd_file(
-        path: &Path,
+        location: &RrdLocation,
         store_kind: StoreKind,
     ) -> Result<Vec<(StoreId, Self)>, super::Error> {
-        if let Some(footer) = read_footer(path).await? {
+        if let Some(footer) = read_footer(location).await? {
             let mut stores = Vec::with_capacity(footer.manifests.len());
             for (store_id, raw_manifest) in footer.manifests {
                 if store_id.kind() == store_kind {
-                    stores.push((store_id, Self::lazy_from_rrd(path, raw_manifest).await?));
+                    stores.push((store_id, Self::lazy_from_rrd(location, raw_manifest).await?));
                 }
             }
             return Ok(stores);
         }
 
-        Ok(load_eager_stores(path)
+        Ok(load_eager_stores(location)
             .await?
             .into_iter()
             .filter(|(store_id, _)| store_id.kind() == store_kind)
@@ -139,43 +140,31 @@ impl ResolvedStore {
     ///
     /// Lazy or eager under the same rule as [`Self::load_rrd_file`].
     pub async fn load_rrd_store(
-        path: &Path,
+        location: &RrdLocation,
         store_id: &StoreId,
     ) -> Result<Option<Self>, super::Error> {
-        if let Some(mut footer) = read_footer(path).await? {
+        if let Some(mut footer) = read_footer(location).await? {
             return match footer.manifests.remove(store_id) {
-                Some(raw_manifest) => Ok(Some(Self::lazy_from_rrd(path, raw_manifest).await?)),
+                Some(raw_manifest) => Ok(Some(Self::lazy_from_rrd(location, raw_manifest).await?)),
                 None => Ok(None),
             };
         }
 
-        Ok(load_eager_stores(path)
+        Ok(load_eager_stores(location)
             .await?
             .remove(store_id)
             .map(Self::Eager))
     }
 
-    /// A store that reads its chunks on demand from the RRD file at `path`.
-    #[cfg_attr(
-        not(target_arch = "wasm32"),
-        expect(
-            clippy::unused_async,
-            reason = "opening the file is only asynchronous on wasm"
-        )
-    )]
+    /// A store that reads its chunks on demand from the RRD file at `location`.
     async fn lazy_from_rrd(
-        path: &Path,
+        location: &RrdLocation,
         raw_manifest: RawRrdManifest,
     ) -> Result<Self, super::Error> {
-        let store_file = cfg_select! {
-            target_arch = "wasm32" => re_web::fs::File::open(path).await?,
-            _ => std::fs::File::open(path)?,
-        };
-
         let provider = Arc::new(
             RrdChunkProvider::from_reader(
-                store_file,
-                path.display().to_string(),
+                location.open().await?,
+                location.to_string(),
                 Arc::new(raw_manifest),
             )
             .map_err(|err| super::Error::RrdLoadingError(err.into()))?,
@@ -185,26 +174,36 @@ impl ResolvedStore {
     }
 }
 
-/// The footer of the RRD file at `path`, or `None` if the file was written without one.
-async fn read_footer(path: &Path) -> Result<Option<RrdFooter>, super::Error> {
-    let file = cfg_select! {
-        target_arch = "wasm32" => re_web::fs::File::open(path).await?,
-        _ => {
-            // TODO(tokio-rs/tokio#1529): Positional reads block the reactor; use `std::fs::File`
-            // until an async positional file API lands (or push reads to `spawn_blocking`).
-            std::fs::File::open(path)?
-        }
-    };
-
-    re_log_encoding::read_rrd_footer(&file)
+/// The footer of the RRD file at `location`, or `None` if the file was written without one.
+async fn read_footer(location: &RrdLocation) -> Result<Option<RrdFooter>, super::Error> {
+    re_log_encoding::read_rrd_footer(&location.open().await?)
         .await
         .map_err(|err| super::Error::RrdLoadingError(err.into()))
 }
 
-/// Every store of the RRD file at `path`, read whole into memory.
+/// Every store of the RRD file at `location`, read whole into memory.
 async fn load_eager_stores(
-    path: &Path,
+    location: &RrdLocation,
 ) -> Result<BTreeMap<StoreId, ChunkStoreHandle>, super::Error> {
+    let config = super::InMemoryStore::default_eager_chunk_store_config();
+
+    let path = match location {
+        RrdLocation::File(path) => path,
+
+        #[cfg(all(feature = "s3", not(target_arch = "wasm32")))]
+        RrdLocation::S3(object) => {
+            use re_async::AsyncReadAt as _;
+            re_log::warn!(
+                "{location} has no footer, so all of it is loaded into memory. `rerun rrd optimize` writes one"
+            );
+            let all = re_span::Span::from_start_len(0, object.size());
+            let reader = futures::io::Cursor::new(object.read_exact_at(all).await?);
+            return re_chunk_store::ChunkStore::handle_from_rrd_reader_async(&config, reader)
+                .await
+                .map_err(super::Error::RrdLoadingError);
+        }
+    };
+
     cfg_select! {
         target_arch = "wasm32" => {
             let reader = futures::io::Cursor::new(re_web::fs::read(path).await?);
@@ -215,12 +214,9 @@ async fn load_eager_stores(
         }
     }
 
-    re_chunk_store::ChunkStore::handle_from_rrd_reader_async(
-        &super::InMemoryStore::default_eager_chunk_store_config(),
-        reader,
-    )
-    .await
-    .map_err(super::Error::RrdLoadingError)
+    re_chunk_store::ChunkStore::handle_from_rrd_reader_async(&config, reader)
+        .await
+        .map_err(super::Error::RrdLoadingError)
 }
 
 /// Weak counterpart of [`ResolvedStore`], held by [`StorePool`](super::store_pool::StorePool).
@@ -329,7 +325,7 @@ mod tests {
                 .collect();
 
             let loaded: BTreeSet<StoreId> =
-                ResolvedStore::load_rrd_file(path, StoreKind::Recording)
+                ResolvedStore::load_rrd_file(&path.into(), StoreKind::Recording)
                     .await
                     .expect("failed to load test RRD file")
                     .into_iter()
@@ -368,7 +364,7 @@ mod tests {
                 .collect();
 
             let loaded: BTreeSet<StoreId> =
-                ResolvedStore::load_rrd_file(path, StoreKind::Recording)
+                ResolvedStore::load_rrd_file(&path.into(), StoreKind::Recording)
                     .await
                     .expect("failed to load test RRD file")
                     .into_iter()
@@ -391,13 +387,13 @@ mod tests {
             let absent = StoreId::random(StoreKind::Recording, "test");
             write_rrd(path, &[requested.clone(), other], with_footer);
 
-            let loaded = ResolvedStore::load_rrd_store(path, &requested)
+            let loaded = ResolvedStore::load_rrd_store(&path.into(), &requested)
                 .await
                 .expect("failed to load test RRD file")
                 .map(|store| store.store_id());
             assert_eq!(loaded, Some(requested), "with_footer={with_footer}");
 
-            let missing = ResolvedStore::load_rrd_store(path, &absent)
+            let missing = ResolvedStore::load_rrd_store(&path.into(), &absent)
                 .await
                 .expect("failed to load test RRD file")
                 .map(|store| store.store_id());

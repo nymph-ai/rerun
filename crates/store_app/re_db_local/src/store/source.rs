@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use arrow::array::{BinaryArray, RecordBatch, RecordBatchOptions};
 use arrow::datatypes::Schema;
@@ -45,6 +45,12 @@ pub struct Source {
     /// Computed once: the backing store is never mutated after registration, so the schema
     /// is fixed for the lifetime of the source.
     schema_sha256: re_sorbet::SchemaId,
+
+    /// The properties of a lazy store, kept after they were first read.
+    ///
+    /// They're needed for every listing of the dataset, and reading them again each time is slow
+    /// when the recording is far away. The backing store is never mutated after registration.
+    lazy_properties: OnceLock<RecordBatch>,
 }
 
 impl Source {
@@ -69,6 +75,7 @@ impl Source {
             storage_location,
             layer_info,
             schema_sha256,
+            lazy_properties: OnceLock::new(),
         })
     }
 
@@ -154,7 +161,16 @@ impl Source {
     }
 
     pub async fn compute_properties(&self) -> Result<RecordBatch, super::Error> {
-        self.resolved.extract_properties().await
+        if let Some(properties) = self.lazy_properties.get() {
+            return Ok(properties.clone());
+        }
+
+        let properties = self.resolved.extract_properties().await?;
+        if matches!(self.resolved, ResolvedStore::Lazy(_)) {
+            // If somebody else was faster, they read the same thing.
+            self.lazy_properties.set(properties.clone()).ok();
+        }
+        Ok(properties)
     }
 
     /// Produce a [`RawRrdManifest`] for this layer, with a `chunk_key` column already populated.

@@ -91,5 +91,12 @@ To add new files, [write them to the dataset](write-data.md), or restart the ser
 ## Registering files on the server's file system
 
 `dataset.register()` on Rerun DB Local accepts `file://` URIs of files on the server's own file system, such as `Path("recording.rrd").resolve().as_uri()`.
-URIs for object stores, such as `s3://` or `gs://`, are not supported.
-To register recordings from object storage, use [Rerun DB](../rerun-db/overview.md), or download the files first.
+
+### Recordings in S3
+
+A server built with the `s3` feature (`cargo build -p rerun-cli --features db_local,s3`) also takes `s3://bucket/key.rrd` URIs, and `s3://bucket/prefix` for `register_prefix()` and `-d`.
+It finds the `.rrd` objects under a prefix at any depth.
+Recordings are not downloaded: the server reads their footer when they are registered, and their chunks when a client asks for them. Recordings without a footer are loaded into memory in full.
+Access is configured with the `AWS_*` environment variables, such as `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION` and, for S3-compatible stores, `AWS_ENDPOINT`.
+
+Other object stores, such as `gs://`, are not supported. To register recordings from there, use [Rerun DB](../rerun-db/overview.md), or download the files first.

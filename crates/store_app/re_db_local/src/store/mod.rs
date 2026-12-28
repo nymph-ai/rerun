@@ -4,6 +4,9 @@ mod error;
 mod in_memory_store;
 mod layer_info;
 mod resolved_store;
+mod rrd_location;
+#[cfg(all(feature = "s3", not(target_arch = "wasm32")))]
+pub mod s3;
 mod segment;
 mod source;
 mod store_pool;
@@ -17,6 +20,7 @@ pub use self::error::Error;
 pub use self::in_memory_store::InMemoryStore;
 pub use self::layer_info::LayerInfo;
 pub use self::resolved_store::ResolvedStore;
+pub use self::rrd_location::RrdLocation;
 pub use self::segment::{Segment, SourceInsertOutcome};
 pub use self::source::Source;
 pub use self::store_pool::StoreSlotId;

@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use re_log_types::{EntryId, StoreId, StoreKind};
@@ -10,7 +10,8 @@ use re_types_core::LayerName;
 use url::Url;
 
 use crate::store::{
-    Error, InMemoryStore, LayerInfo, ResolvedStore, StoreSlotId, TASK_ID_SUCCESS, TaskResult,
+    Error, InMemoryStore, LayerInfo, ResolvedStore, RrdLocation, StoreSlotId, TASK_ID_SUCCESS,
+    TaskResult,
 };
 #[cfg(target_arch = "wasm32")]
 use re_web::fs;
@@ -43,7 +44,7 @@ pub struct RegisterWithDatasetResult {
 /// A data source that has been validated (paths confirmed to exist, duplicates checked)
 /// but not yet loaded into memory.
 enum ValidatedSource {
-    File(ValidatedFileSource),
+    File(Box<ValidatedFileSource>),
     Memory {
         store_slot_id: StoreSlotId,
         resolved: ResolvedStore,
@@ -54,7 +55,7 @@ enum ValidatedSource {
 
 /// One store of an RRD file, to register as one segment.
 struct ValidatedFileSource {
-    rrd_path: PathBuf,
+    location: RrdLocation,
     layer_info: Arc<LayerInfo>,
     storage_url: url::Url,
 
@@ -220,6 +221,43 @@ async fn validate_file_source(
     segment_id_override: Option<SegmentId>,
     seen: &mut BTreeMap<(LayerName, SegmentId), Vec<url::Url>>,
 ) -> tonic::Result<ValidatedSource> {
+    let location = find_rrd(storage_url).await?;
+    let store_id = select_store(&location, storage_url, store_kind, requested_store_id).await?;
+
+    let segment_id =
+        segment_id_override.unwrap_or_else(|| SegmentId::from(store_id.recording_id()));
+    seen.entry((layer_info.name.clone(), segment_id.clone()))
+        .or_default()
+        .push(storage_url.clone());
+
+    Ok(ValidatedSource::File(Box::new(ValidatedFileSource {
+        location,
+        layer_info,
+        storage_url: storage_url.clone(),
+        storage_location,
+        store_id,
+        segment_id,
+    })))
+}
+
+/// The RRD at `storage_url`, which must exist.
+async fn find_rrd(storage_url: &url::Url) -> tonic::Result<RrdLocation> {
+    #[cfg(all(feature = "s3", not(target_arch = "wasm32")))]
+    if storage_url.scheme() == crate::store::s3::SCHEME {
+        return crate::store::s3::S3Object::find(storage_url)
+            .await
+            .map(RrdLocation::S3)
+            .map_err(|err| match err.kind() {
+                std::io::ErrorKind::NotFound => {
+                    tonic::Status::not_found(format!("RRD file not found: {storage_url}"))
+                }
+                std::io::ErrorKind::InvalidInput => {
+                    tonic::Status::invalid_argument(err.to_string())
+                }
+                _ => tonic::Status::internal(format!("Failed to look up {storage_url}: {err:#}")),
+            });
+    }
+
     let rrd_path = rrd_path_from_url(storage_url)?;
     let metadata = fs::metadata(&rrd_path)
         .await
@@ -237,22 +275,7 @@ async fn validate_file_source(
         )));
     }
 
-    let store_id = select_store(&rrd_path, storage_url, store_kind, requested_store_id).await?;
-
-    let segment_id =
-        segment_id_override.unwrap_or_else(|| SegmentId::from(store_id.recording_id()));
-    seen.entry((layer_info.name.clone(), segment_id.clone()))
-        .or_default()
-        .push(storage_url.clone());
-
-    Ok(ValidatedSource::File(ValidatedFileSource {
-        rrd_path,
-        layer_info,
-        storage_url: storage_url.clone(),
-        storage_location,
-        store_id,
-        segment_id,
-    }))
+    Ok(RrdLocation::File(rrd_path))
 }
 
 fn rrd_path_from_url(storage_url: &url::Url) -> tonic::Result<PathBuf> {
@@ -355,22 +378,23 @@ async fn load_sources(validated: Vec<ValidatedSource>) -> tonic::Result<Vec<Read
                 });
             }
 
-            ValidatedSource::File(ValidatedFileSource {
-                rrd_path,
-                layer_info,
-                storage_url,
-                storage_location,
-                store_id,
-                segment_id,
-            }) => {
-                re_log::info!("Loading {rrd_path:?}…");
+            ValidatedSource::File(source) => {
+                let ValidatedFileSource {
+                    location,
+                    layer_info,
+                    storage_url,
+                    storage_location,
+                    store_id,
+                    segment_id,
+                } = *source;
+                re_log::info!("Loading {location}…");
 
-                let resolved = ResolvedStore::load_rrd_store(&rrd_path, &store_id)
+                let resolved = ResolvedStore::load_rrd_store(&location, &store_id)
                     .await?
                     .ok_or_else(|| {
                         tonic::Status::internal(format!(
                             "store {store_id:?} was found when validating the RRD, but not when \
-                             loading it\nFile path: {rrd_path:?}"
+                             loading it\nFile path: {location}"
                         ))
                     })?;
 
@@ -505,7 +529,7 @@ fn push_failed_source(
 
 // ---
 
-/// The store that a data source registers out of the RRD file at `rrd_path`, without loading
+/// The store that a data source registers out of the RRD file at `location`, without loading
 /// chunk data.
 ///
 /// With `requested_store_id`, that is this store, which the file must hold and which must be of
@@ -514,31 +538,20 @@ fn push_failed_source(
 /// Without it, that is the first store of kind `store_kind` that the file announces, in stream
 /// order. A file with no such store is refused.
 async fn select_store(
-    rrd_path: &Path,
+    location: &RrdLocation,
     storage_url: &url::Url,
     store_kind: StoreKind,
     requested_store_id: Option<StoreId>,
 ) -> tonic::Result<StoreId> {
-    let file = cfg_select! {
-        target_arch = "wasm32" => re_web::fs::File::open(rrd_path).await.map_err(|err| {
-            tonic::Status::internal(format!(
-                "Failed to open RRD file: {err:#}\nFile path: {rrd_path:?}"
-            ))
-        })?,
-        _ => {
-            // TODO(tokio-rs/tokio#1529): positional reads block the reactor; use `std::fs::File`
-            // until an async positional file API lands (or push reads to `spawn_blocking`).
-            std::fs::File::open(rrd_path).map_err(|err| {
-                tonic::Status::internal(format!(
-                    "Failed to open RRD file: {err:#}\nFile path: {rrd_path:?}"
-                ))
-            })?
-        }
-    };
+    let file = location.open().await.map_err(|err| {
+        tonic::Status::internal(format!(
+            "Failed to open RRD file: {err:#}\nFile path: {location}"
+        ))
+    })?;
 
     let store_ids: BTreeSet<StoreId> = match re_log_encoding::enumerate_rrd_stores(&file).await {
         Ok(store_ids) => store_ids.into_iter().collect(),
-        Err(err) => return Err(enumerate_error_status(err, &file, rrd_path).await),
+        Err(err) => return Err(enumerate_error_status(err, &file, location).await),
     };
 
     if let Some(store_id) = requested_store_id {
@@ -588,21 +601,21 @@ async fn select_store(
             Ok(store_id)
         }
         Ok(None) => Err(no_store()),
-        Err(err) => Err(enumerate_error_status(err, &file, rrd_path).await),
+        Err(err) => Err(enumerate_error_status(err, &file, location).await),
     }
 }
 
-/// Classifies a failure to enumerate the stores of the RRD file at `rrd_path`.
+/// Classifies a failure to enumerate the stores of the RRD file at `location`.
 async fn enumerate_error_status(
     err: re_log_encoding::CodecError,
     file: &impl re_async::AsyncReadAt,
-    rrd_path: &Path,
+    location: &RrdLocation,
 ) -> tonic::Status {
     match err {
         re_log_encoding::CodecError::NotAnRrd(err) => {
             let file_type = guess_file_type(file).await;
             tonic::Status::invalid_argument(format!(
-                "{err} (detected file type: {file_type})\nFile path: {rrd_path:?}"
+                "{err} (detected file type: {file_type})\nFile path: {location}"
             ))
         }
         err @ (re_log_encoding::CodecError::IncompatibleRerunVersion { .. }

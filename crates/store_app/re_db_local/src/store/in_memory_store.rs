@@ -31,6 +31,8 @@ use re_types_core::LayerName;
 use crate::NamedPath;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::OnError;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::store::RrdLocation;
 use crate::store::store_pool::StorePool;
 use crate::store::table::TableType;
 use crate::store::task_registry::TaskRegistry;
@@ -180,7 +182,7 @@ impl InMemoryStore {
     pub async fn register_rrd_to_dataset(
         &mut self,
         dataset_id: EntryId,
-        path: &std::path::Path,
+        location: &RrdLocation,
         layer_name: Option<LayerName>,
         on_duplicate: IfDuplicateBehavior,
         store_kind: StoreKind,
@@ -192,7 +194,7 @@ impl InMemoryStore {
         dataset
             .register_rrd(
                 &mut self.store_pool,
-                path,
+                location,
                 layer_name,
                 on_duplicate,
                 store_kind,
@@ -209,6 +211,13 @@ impl InMemoryStore {
         on_duplicate: IfDuplicateBehavior,
         on_error: OnError,
     ) -> Result<(), Error> {
+        #[cfg(feature = "s3")]
+        if let Some(url) = named_path.s3_url() {
+            return self
+                .load_s3_prefix_as_dataset(&url, named_path.name.as_deref(), on_duplicate, on_error)
+                .await;
+        }
+
         let directory = tokio::fs::canonicalize(&named_path.path).await?;
         if !directory.is_dir() {
             return Err(std::io::Error::new(
@@ -244,7 +253,7 @@ impl InMemoryStore {
                     let load_result = self
                         .register_rrd_to_dataset(
                             dataset_id,
-                            &entry.path(),
+                            &RrdLocation::File(entry.path()),
                             None,
                             on_duplicate,
                             StoreKind::Recording,
@@ -271,6 +280,79 @@ impl InMemoryStore {
         self.update_entries_table()?;
 
         re_log::info!("Finished loading {}", directory.display());
+
+        Ok(())
+    }
+
+    /// Load every RRD under an `s3://` prefix.
+    #[cfg(all(feature = "s3", not(target_arch = "wasm32")))]
+    async fn load_s3_prefix_as_dataset(
+        &mut self,
+        url: &url::Url,
+        name: Option<&str>,
+        on_duplicate: IfDuplicateBehavior,
+        on_error: OnError,
+    ) -> Result<(), Error> {
+        use futures::StreamExt as _;
+
+        use crate::store::ResolvedStore;
+
+        const PARALLEL_OPENS: usize = 16;
+
+        let objects = super::s3::list_rrds(url).await?;
+
+        let name = name
+            .or_else(|| url.path().split('/').rfind(|part| !part.is_empty()))
+            .or_else(|| url.host_str())
+            .unwrap_or_default();
+        let dataset_id = self.create_dataset(
+            EntryName::new(name.to_owned()).map_err(Error::InvalidEntryName)?,
+            None,
+            DatasetPolicy::default(),
+        )?;
+
+        // Opening one takes a few round trips, so do several at a time. They're still registered
+        // in order.
+        let opening: Vec<_> = objects
+            .into_iter()
+            .map(|object| async move {
+                let location = RrdLocation::S3(object);
+                let stores = ResolvedStore::load_rrd_file(&location, StoreKind::Recording).await;
+                (location, stores)
+            })
+            .collect();
+        let mut opened = futures::stream::iter(opening).buffered(PARALLEL_OPENS);
+
+        while let Some((location, stores)) = opened.next().await {
+            let load_result = match stores {
+                Ok(stores) => {
+                    let dataset = self
+                        .datasets
+                        .get_mut(&dataset_id)
+                        .ok_or(Error::EntryIdNotFound(dataset_id))?;
+                    dataset
+                        .register_loaded_rrd(
+                            &mut self.store_pool,
+                            &location,
+                            None,
+                            on_duplicate,
+                            stores,
+                        )
+                        .await
+                }
+                Err(err) => Err(err),
+            };
+            if let Err(err) = load_result {
+                match on_error {
+                    OnError::Continue => re_log::warn!("Failed loading {location}: {err}"),
+                    OnError::Abort => return Err(err),
+                }
+            }
+        }
+
+        self.update_entries_table()?;
+
+        re_log::info!("Finished loading {url}");
 
         Ok(())
     }

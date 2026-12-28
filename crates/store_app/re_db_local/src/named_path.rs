@@ -9,6 +9,15 @@ pub struct NamedPath {
     pub path: PathBuf,
 }
 
+#[cfg(all(feature = "s3", not(target_arch = "wasm32")))]
+impl NamedPath {
+    /// The url, if this is an `s3://` prefix and not a local path.
+    pub fn s3_url(&self) -> Option<url::Url> {
+        let url = url::Url::parse(self.path.to_str()?).ok()?;
+        (url.scheme() == crate::store::s3::SCHEME).then_some(url)
+    }
+}
+
 /// A named collection of paths.
 #[derive(Debug, Clone)]
 pub struct NamedPathCollection {

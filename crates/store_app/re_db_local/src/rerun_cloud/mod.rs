@@ -182,7 +182,7 @@ impl RerunCloudHandlerBuilder {
                 .store
                 .register_rrd_to_dataset(
                     dataset_id,
-                    &rrd_path,
+                    &crate::store::RrdLocation::File(rrd_path.clone()),
                     None,
                     on_duplicate,
                     StoreKind::Recording,
@@ -482,6 +482,24 @@ impl RerunCloudHandler {
                         return Err(tonic::Status::invalid_argument(
                             "memory:// URLs cannot be used as prefix data sources",
                         ));
+                    }
+                    #[cfg(feature = "s3")]
+                    if source.storage_url.scheme() == crate::store::s3::SCHEME {
+                        let url = &source.storage_url;
+                        let objects = crate::store::s3::list_rrds(url).await.map_err(|err| {
+                            tonic::Status::invalid_argument(format!("Failed to list {url}: {err:#}"))
+                        })?;
+                        if objects.is_empty() {
+                            return Err(tonic::Status::invalid_argument(format!(
+                                "no rrd files found in {url}"
+                            )));
+                        }
+                        resolved.extend(objects.into_iter().map(|object| DataSource {
+                            storage_url: object.url().clone(),
+                            is_prefix: false,
+                            ..source.clone()
+                        }));
+                        continue;
                     }
                     let path = source.storage_url.to_file_path().map_err(|()| {
                         tonic::Status::invalid_argument(format!(

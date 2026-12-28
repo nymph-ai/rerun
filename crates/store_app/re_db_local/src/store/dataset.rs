@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use arrow::array::{ArrayRef, RecordBatch, RecordBatchOptions, create_array};
 use arrow::datatypes::{Field, Schema};
+use futures::{StreamExt as _, TryStreamExt as _};
 use itertools::{Either, Itertools as _};
 use parking_lot::Mutex;
 use re_arrow_util::RecordBatchExt as _;
@@ -26,11 +27,11 @@ use re_sorbet::metadata::RERUN_KIND;
 use re_types_core::LayerName;
 use url::Url;
 
-#[cfg(not(target_arch = "wasm32"))]
-use crate::store::store_pool::StorePool;
 use crate::store::{
     Error, LayerInfo, ResolvedStore, Segment, Source, SourceInsertOutcome, StoreSlotId, Tracked,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use crate::store::{RrdLocation, store_pool::StorePool};
 
 /// The mutable inner state of a [`Dataset`], wrapped in [`Tracked`] for automatic timestamp updates.
 pub struct DatasetInner {
@@ -329,7 +330,20 @@ impl Dataset {
         Ok(schema)
     }
 
+    /// Read the properties of these sources, several at a time, so that they're at hand afterwards.
+    async fn fetch_properties(sources: impl Iterator<Item = &Source>) -> Result<(), Error> {
+        const PARALLEL_READS: usize = 16;
+
+        let reads: Vec<_> = sources.map(|source| source.compute_properties()).collect();
+        futures::stream::iter(reads)
+            .buffer_unordered(PARALLEL_READS)
+            .try_for_each(|_| futures::future::ready(Ok(())))
+            .await
+    }
+
     pub async fn segment_table(&self) -> Result<RecordBatch, Error> {
+        Self::fetch_properties(self.iter_sources()).await?;
+
         let row_count = self.inner.segments.len();
 
         let mut all_segment_properties = Vec::with_capacity(row_count);
@@ -432,6 +446,7 @@ impl Dataset {
             });
 
         let layers: Vec<(&LayerName, String, &Source)> = segment_rows.collect();
+        Self::fetch_properties(layers.iter().map(|(_, _, source)| *source)).await?;
         let row_count = layers.len();
 
         let mut layer_names = Vec::with_capacity(row_count);
@@ -725,25 +740,44 @@ impl Dataset {
     pub async fn register_rrd(
         &mut self,
         pool: &mut StorePool,
-        path: &Path,
+        location: &RrdLocation,
         layer_name: Option<LayerName>,
         on_duplicate: IfDuplicateBehavior,
         store_kind: StoreKind,
     ) -> Result<BTreeSet<SegmentId>, Error> {
         if store_kind == StoreKind::Blueprint {
-            re_log::debug!("Loading {path:?}…");
+            re_log::debug!("Loading {location}…");
         } else {
-            re_log::info!("Loading {path:?}…");
+            re_log::info!("Loading {location}…");
         }
 
+        let stores = ResolvedStore::load_rrd_file(location, store_kind).await?;
+        self.register_loaded_rrd(pool, location, layer_name, on_duplicate, stores)
+            .await
+    }
+
+    /// Register the stores of an RRD that has already been opened.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn register_loaded_rrd(
+        &mut self,
+        pool: &mut StorePool,
+        location: &RrdLocation,
+        layer_name: Option<LayerName>,
+        on_duplicate: IfDuplicateBehavior,
+        stores: Vec<(StoreId, ResolvedStore)>,
+    ) -> Result<BTreeSet<SegmentId>, Error> {
         let layer_name = layer_name.unwrap_or_else(LayerName::base);
         let layer_info = Arc::new(LayerInfo {
             name: layer_name.clone(),
         });
-        let storage_url = file_url(path)?;
+        let storage_url = match location {
+            RrdLocation::File(path) => file_url(path)?,
+            #[cfg(feature = "s3")]
+            RrdLocation::S3(object) => object.url().clone(),
+        };
         let mut new_segment_ids = BTreeSet::default();
 
-        for (store_id, resolved) in ResolvedStore::load_rrd_file(path, store_kind).await? {
+        for (store_id, resolved) in stores {
             let segment_id = SegmentId::new(store_id.recording_id().to_string());
             let slot_id = StoreSlotId::new();
             pool.register_with_id(slot_id, &resolved);

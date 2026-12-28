@@ -415,6 +415,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
   "NSObject",
   "NSString",
 ] }
+object_store = { version = "0.13.2", default-features = false, features = ["aws"] } # Same version as `datafusion` and `lance` use
 opentelemetry = { version = "0.32.0", features = ["metrics"] }
 opentelemetry-appender-tracing = "0.32.0"
 opentelemetry-http = "0.32.0"

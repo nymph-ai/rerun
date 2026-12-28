@@ -55,6 +55,9 @@ pub struct Args {
     /// Load a directory of RRD as dataset (can be specified multiple times).
     /// You can specify only a path or provide a name such as
     /// `-d my_dataset=./path/to/files`
+    ///
+    /// With the `s3` feature, an `s3://bucket/prefix` works too. Recordings are then streamed
+    /// from there, using the `AWS_*` environment variables for access.
     #[clap(long = "dataset", short = 'd', value_name = "[NAME=]DIR_PATH")]
     pub dataset_prefixes: Vec<NamedPath>,
 
